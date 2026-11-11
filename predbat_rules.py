@@ -53,6 +53,12 @@ BURST = "modbus_burst"
 RATE = "modbus_rate"
 WRITE_STALL = "write_stall"
 BASELINE_DRIFT = "baseline_drift"
+PREDBAT_DOWN = "predbat_down"
+
+# Predbat rewrites predbat.status every ~5 min (measured 2026-11-11). After an HA
+# restart it was gone for ~14 min and came back on its own (H-46), so 20 min
+# without a status update means it is not coming back by itself.
+DEFAULT_DOWN_AFTER = 1200
 
 
 def find_burst(
@@ -225,6 +231,40 @@ def write_stall(
             ),
         }
     return None
+
+
+def predbat_down(
+    last_seen: float,
+    now: float,
+    after: float = DEFAULT_DOWN_AFTER,
+) -> dict[str, Any] | None:
+    """Return a finding if Predbat has not updated its status for `after` seconds.
+
+    `last_seen` is the newest `predbat.status` update the guard has seen (it
+    keeps the value while the entity is missing). This is the H-46 case: Predbat
+    gives up when HA is down, and its entities disappear from HA until it runs
+    again. The inverter is then left on whatever Predbat last set.
+    """
+    age = now - last_seen
+    if age < after:
+        return None
+    return {
+        "rule": PREDBAT_DOWN,
+        "age_s": age,
+        "detail": (
+            f"Predbat has not updated predbat.status for {int(age / 60)} min -- it is "
+            f"not controlling the battery; restart the predbat container on docker4"
+        ),
+    }
+
+
+def predbat_restarted(writes_now: int, writes_before: int) -> bool:
+    """A write counter that goes DOWN means Predbat restarted, not that it wrote.
+
+    Measured 2026-10-09: 216 -> 0 on a restart. Scored as a change, it would make
+    a restarted Predbat look as if it had just written to the inverter.
+    """
+    return writes_now < writes_before
 
 
 def in_control_period(

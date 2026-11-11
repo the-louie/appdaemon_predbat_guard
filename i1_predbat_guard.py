@@ -55,6 +55,7 @@ import json
 import os
 import re
 import time
+from datetime import datetime
 from typing import Any
 
 import appdaemon.plugins.hass.hassapi as hass
@@ -66,7 +67,7 @@ import predbat_rules as rules
 # Owner, IQ-22 2026-10-29: money is being lost now, and it can be fixed remotely
 # -> urgent. Burst and rate are early warnings of a degrading link; if it
 # degrades far enough, WRITE_STALL fires anyway -> non-urgent.
-URGENT_RULES = frozenset({rules.WRITE_STALL, rules.BASELINE_DRIFT})
+URGENT_RULES = frozenset({rules.WRITE_STALL, rules.BASELINE_DRIFT, rules.PREDBAT_DOWN})
 
 HA_UNAVAILABLE_STATES = frozenset({"unavailable", "unknown", ""})
 
@@ -172,6 +173,10 @@ class PredbatGuard(hass.Hass):
         # it (rules.choose_plan). Memory only: a restart starts without one.
         self.last_plan: list[dict[str, float]] | None = None
         self.last_plan_at: float | None = None
+        # Newest predbat.status update seen (rules.predbat_down). Starts at now, so
+        # a guard restart never alerts before Predbat has had `down_after` to show.
+        self.predbat_seen: float = max(state.get("predbat_seen") or 0.0, time.time())
+        self.down_after = int(self.args.get("down_after", rules.DEFAULT_DOWN_AFTER))
         self.predbat_controlled = list(self.args.get(
             "predbat_controlled_settings", rules.DEFAULT_PREDBAT_CONTROLLED))
         self.sent: dict[str, float] = state.get("sent", {})
@@ -233,6 +238,7 @@ class PredbatGuard(hass.Hass):
             "last_writes": self.last_writes,
             "last_write_change": self.last_write_change,
             "run_start": self.run_start,
+            "predbat_seen": self.predbat_seen,
             "sent": self.sent,
         }
         tmp = f"{self.state_file}.tmp"
@@ -278,8 +284,23 @@ class PredbatGuard(hass.Hass):
 
     # ------------------------------------------------------------------ scan
 
+    def status_updated(self) -> float | None:
+        """Epoch of predbat.status's last update, or None if it is missing."""
+        raw = self.get_state(self.status_entity, attribute="last_updated")
+        if not raw:
+            return None
+        try:
+            return datetime.fromisoformat(str(raw)).timestamp()
+        except ValueError:
+            return None
+
     def scan(self, kwargs) -> None:
         now = time.time()
+        seen = self.status_updated()
+        if seen is not None:
+            self.predbat_seen = max(self.predbat_seen, seen)
+        down = rules.predbat_down(self.predbat_seen, now, self.down_after)
+
         writes = self.read_int(self.writes_entity)
         if writes is None:
             self.log(
@@ -287,10 +308,13 @@ class PredbatGuard(hass.Hass):
                 "this cycle",
                 level="WARNING",
             )
+            self.dispatch([down] if down else [], now)
             return
 
         previous = self.last_writes if self.last_writes is not None else writes
-        if writes != previous:
+        if rules.predbat_restarted(writes, previous):
+            self.log(f"Predbat restarted: write counter {previous} -> {writes}")
+        elif writes != previous:
             self.last_write_change = now
         windows, self.run_start = rules.track_run(self.plan_windows(), now, self.run_start)
         findings = rules.evaluate(
@@ -309,7 +333,10 @@ class PredbatGuard(hass.Hass):
             controlled=self.predbat_controlled,
         )
         self.last_writes = writes
+        self.dispatch(([down] if down else []) + findings, now)
 
+    def dispatch(self, findings: list[dict[str, Any]], now: float) -> None:
+        """Send, hold or clear findings under the notification policy."""
         by_key = {f["rule"]: f for f in findings}
         before = dict(self.sent)
         to_send, held, self.sent = policy.apply(
