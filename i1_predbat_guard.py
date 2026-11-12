@@ -173,6 +173,7 @@ class PredbatGuard(hass.Hass):
         # it (rules.choose_plan). Memory only: a restart starts without one.
         self.last_plan: list[dict[str, float]] | None = None
         self.last_plan_at: float | None = None
+        self.missing_since: dict[str, float] = {}
         # Newest predbat.status update seen (rules.predbat_down). Starts at now, so
         # a guard restart never alerts before Predbat has had `down_after` to show.
         self.predbat_seen: float = max(state.get("predbat_seen") or 0.0, time.time())
@@ -317,13 +318,16 @@ class PredbatGuard(hass.Hass):
         elif writes != previous:
             self.last_write_change = now
         windows, self.run_start = rules.track_run(self.plan_windows(), now, self.run_start)
+        actual = self.current_settings()
+        self.missing_since = rules.track_missing(
+            actual, self.missing_since, now)
         findings = rules.evaluate(
             timeouts=self.timeouts,
             writes_now=writes,
             writes_before=previous,
             windows=windows,
             expected=self.expected_settings,
-            actual=self.current_settings(),
+            actual=actual,
             now=now,
             burst_count=self.burst_count,
             burst_window=self.burst_window,
@@ -331,6 +335,7 @@ class PredbatGuard(hass.Hass):
             rate_window=self.rate_window,
             last_change=self.last_write_change,
             controlled=self.predbat_controlled,
+            missing_since=self.missing_since,
         )
         self.last_writes = writes
         self.dispatch(([down] if down else []) + findings, now)

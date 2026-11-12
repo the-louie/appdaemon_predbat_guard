@@ -59,6 +59,11 @@ PREDBAT_DOWN = "predbat_down"
 # restart it was gone for ~14 min and came back on its own (H-46), so 20 min
 # without a status update means it is not coming back by itself.
 DEFAULT_DOWN_AFTER = 1200
+# A watched setting that reads unavailable is "no data", not drift, until it has
+# been missing this long. 2026-11-11 23:02: five Modbus timeouts (22:55-23:02)
+# made all five settings read unavailable for a few minutes and raised a false
+# drift alert. Same 20 min as predbat_down.
+DEFAULT_MISSING_AFTER = 1200
 
 
 def find_burst(
@@ -277,17 +282,35 @@ def in_control_period(
     return any(w["start"] - before <= now < w["end"] + after for w in windows)
 
 
+def track_missing(
+    actual: Mapping[str, str | None],
+    missing_since: Mapping[str, float],
+    now: float,
+) -> dict[str, float]:
+    """Return when each currently missing setting was first seen missing.
+
+    A setting that reads again is dropped, so the next gap starts a new clock.
+    """
+    return {k: missing_since.get(k, now) for k, v in actual.items() if v is None}
+
+
 def baseline_drift(
     expected: Mapping[str, str],
     actual: Mapping[str, str | None],
     skip: Iterable[str] = (),
+    missing_since: Mapping[str, float] | None = None,
+    now: float | None = None,
+    missing_after: float = DEFAULT_MISSING_AFTER,
 ) -> dict[str, Any] | None:
     """Return a finding if any watched setting no longer matches the baseline.
 
     This is H-44f: the grid operator can push settings to the inverter and
     nothing announces it, so the only detection is comparison. A setting that has
-    gone *missing* counts as drift — an entity that stopped existing is not
-    reassurance. Keys in `skip` are not compared (Predbat is driving them now).
+    gone *missing* counts as drift once it has been missing for `missing_after`
+    seconds — an entity that stopped existing is not reassurance, but a short
+    Modbus timeout is not a change either. Without `missing_since`/`now` a missing
+    setting counts at once. Keys in `skip` are not compared (Predbat is driving
+    them now).
     """
     skip = set(skip)
     changed = []
@@ -297,6 +320,9 @@ def baseline_drift(
         want = str(expected[key])
         got = actual.get(key)
         if got is None:
+            since = (missing_since or {}).get(key)
+            if since is not None and now is not None and now - since < missing_after:
+                continue
             changed.append((key, want, "MISSING"))
         elif str(got) != want:
             changed.append((key, want, str(got)))
@@ -324,6 +350,7 @@ def evaluate(
     rate_window: float = DEFAULT_RATE_WINDOW,
     last_change: float | None = None,
     controlled: Iterable[str] = DEFAULT_PREDBAT_CONTROLLED,
+    missing_since: Mapping[str, float] | None = None,
 ) -> list[dict[str, Any]]:
     """Run every rule and return the findings, most serious first.
 
@@ -334,7 +361,7 @@ def evaluate(
     skip = controlled if in_control_period(windows, now) else ()
     findings = [
         write_stall(writes_now, writes_before, windows, now, last_change),
-        baseline_drift(expected, actual, skip),
+        baseline_drift(expected, actual, skip, missing_since, now),
         find_burst(timeouts, now, count=burst_count, window=burst_window),
         find_rate(timeouts, now, maximum=rate_max, window=rate_window),
     ]
