@@ -45,8 +45,9 @@ DEFAULT_WRITE_LEAD = 1800  # a write this long before a window still counts
 DEFAULT_WRITE_GRACE = 600  # give Predbat this long into a window before judging
 DEFAULT_CONTROL_BEFORE = 900  # Predbat may change its settings this early ...
 DEFAULT_CONTROL_AFTER = 600  # ... and restore them this late
-# Settings Predbat itself changes during a window (discharge power is set to 0
-# while it charges). Drift on these is only judged outside windows.
+# Settings Predbat itself changes (discharge power: 0 W while it charges or holds,
+# 1500 W when it limits export; measured 2026-11-14..16, also outside windows).
+# Drift on these is only judged while Predbat is down and outside its windows.
 DEFAULT_PREDBAT_CONTROLLED = ("number.battery_maximum_discharging_power",)
 
 BURST = "modbus_burst"
@@ -351,6 +352,7 @@ def evaluate(
     last_change: float | None = None,
     controlled: Iterable[str] = DEFAULT_PREDBAT_CONTROLLED,
     missing_since: Mapping[str, float] | None = None,
+    predbat_up: bool = False,
 ) -> list[dict[str, Any]]:
     """Run every rule and return the findings, most serious first.
 
@@ -358,7 +360,9 @@ def evaluate(
     now, drift means somebody else changed it, and the Modbus counts are context.
     """
     windows = list(windows)
-    skip = controlled if in_control_period(windows, now) else ()
+    # A running Predbat rewrites its own settings every ~5 min, so only a down
+    # Predbat leaves them for us to judge (false alerts 2026-11-14..16).
+    skip = controlled if predbat_up or in_control_period(windows, now) else ()
     findings = [
         write_stall(writes_now, writes_before, windows, now, last_change),
         baseline_drift(expected, actual, skip, missing_since, now),

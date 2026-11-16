@@ -336,6 +336,7 @@ class PredbatGuard(hass.Hass):
             last_change=self.last_write_change,
             controlled=self.predbat_controlled,
             missing_since=self.missing_since,
+            predbat_up=down is None,
         )
         self.last_writes = writes
         self.dispatch(([down] if down else []) + findings, now)
