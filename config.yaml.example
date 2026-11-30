@@ -42,6 +42,14 @@ predbat_guard:
     number.battery_end_of_discharge_soc: "10.0"
     number.battery_maximum_discharging_power: "2500"
     switch.predbat_set_read_only: "off"
+    # Also watched since 2026-11-30: settings that never change in normal use
+    # (14 days at one value). Left out on purpose: the grid-charge maximum power,
+    # which Predbat itself rewrites many times a day, so a value there says nothing.
+    number.battery_maximum_charging_power: "5000"
+    number.battery_end_of_charge_soc: "100.0"
+    number.battery_peak_shaving_soc: "10.0"
+    select.battery_excess_pv_energy_use_in_tou: "charge"
+    sensor.battery_capacity_control_periods: "1"
 
   # Predbat's write counter and its status entity. The status entity's "debug"
   # attribute carries best_charge_window / best_export_window, which is how the
