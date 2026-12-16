@@ -72,6 +72,9 @@ URGENT_RULES = frozenset({rules.WRITE_STALL, rules.BASELINE_DRIFT, rules.PREDBAT
 HA_UNAVAILABLE_STATES = frozenset({"unavailable", "unknown", ""})
 
 DEFAULT_INTERVAL = 300
+# H-84: how long to wait at start for Predbat's entities, and how often to look.
+DEFAULT_START_WAIT = 1800
+START_RETRY = 60
 DEFAULT_CHANNEL = "predbat_guard_alerts"
 DEFAULT_PRIORITY = "high"
 DEFAULT_STATE_FILE = "/conf/predbat_guard_state.json"
@@ -147,16 +150,57 @@ class PredbatGuard(hass.Hass):
         self.rate_max = int(self.args.get("rate_max", rules.DEFAULT_RATE_MAX))
         self.rate_window = int(self.args.get("rate_window", rules.DEFAULT_RATE_WINDOW))
 
-        # Entity existence is a config error here, not a tolerated outage: this app
-        # exists to detect silence, so it must not itself fail silently. The T-04
-        # dead-hardware carve-out does not apply — none of these are hardware.
-        for entity in (self.writes_entity, self.status_entity, self.availability_entity):
-            if not self.entity_exists(entity):
-                raise ValueError(
-                    f"entity {entity!r} does not exist. Refusing to start: a guard "
-                    "bound to a missing entity reports 'all clear' forever."
-                )
+        # H-84: Predbat creates its entities a while after it starts, and after a
+        # full container update AppDaemon can read HA's state first. AppDaemon's
+        # cache never adds an entity created later, so the old hard refusal left
+        # the guard down until the next AppDaemon restart (2026-12-13, 12-15).
+        # Now: an entity HA has but AppDaemon missed is added to the local cache;
+        # one HA lacks too is waited for, `start_wait` seconds at most, and then
+        # alerted on. Not starting silently is still the rule: a guard bound to a
+        # missing entity reports "all clear" forever.
+        self.start_wait = int(self.args.get("start_wait", DEFAULT_START_WAIT))
+        self._start_by = time.time() + self.start_wait
+        self._start_warned = False
+        self._try_start({})
 
+    def _try_start(self, kwargs) -> None:
+        """Start watching once all three entities are visible; else retry, then alert."""
+        missing = [e for e in (self.writes_entity, self.status_entity, self.availability_entity)
+                   if not self._ensure_entity(e)]
+        if not missing:
+            self._start_watching()
+            return
+        if time.time() >= self._start_by:
+            detail = (f"Predbat guard is NOT running: {', '.join(missing)} still missing "
+                      f"in Home Assistant after {self.start_wait // 60} min. Check Predbat.")
+            self.log(detail, level="ERROR")
+            self.alert({"rule": rules.PREDBAT_DOWN, "detail": detail}, "guard could not start")
+            return
+        if not self._start_warned:
+            self._start_warned = True
+            self.log(f"waiting for {', '.join(missing)} (Predbat may still be starting); "
+                     f"retrying every {START_RETRY}s for up to {self.start_wait}s",
+                     level="WARNING")
+        self.run_in(self._try_start, START_RETRY)
+
+    def _ensure_entity(self, entity: str) -> bool:
+        """True if AppDaemon can see `entity`, adding it locally when only HA has it."""
+        if self.entity_exists(entity):
+            return True
+        try:
+            count = self.render_template("{{ expand('" + entity + "') | count }}")
+            if str(count).strip() != "1":
+                return False
+            state = self.render_template("{{ states('" + entity + "') }}")
+            self.add_entity(entity, state=str(state))
+        except Exception as exc:  # HA unreachable: count it as missing, retry later
+            self.log(f"could not check {entity} in Home Assistant: {exc}", level="WARNING")
+            return False
+        self.log(f"{entity} exists in Home Assistant but was created after AppDaemon "
+                 "started; added to AppDaemon's cache")
+        return True
+
+    def _start_watching(self) -> None:
         state = self.load_state()
         self.timeouts: list[float] = state.get("timeouts", [])
         self.last_writes: int | None = state.get("last_writes")

@@ -72,6 +72,10 @@ predbat_guard:
   # Scan interval, seconds. Minimum 60; Predbat replans every ~5 min so polling
   # faster only adds load.
   interval: 300
+  # Seconds to wait at start for Predbat's entities (it creates them after it starts);
+  # an entity HA has but AppDaemon missed is added to AppDaemon's cache at once.
+  # Still missing after this: an urgent "guard is NOT running" alert.
+  start_wait: 1800
 
   # Policy D2. The FIRST alert for a condition always sends, whatever the hour —
   # quiet hours suppress nagging, not news. Repeats are held during the window
